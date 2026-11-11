@@ -30,6 +30,7 @@ from pipeline.models import POISON_BODIES, generate
 from pipeline.msgqueue import InMemoryQueue, SqsQueue
 from pipeline.producer import Producer
 from pipeline.store import PostgresStore, SqliteStore
+from pipeline.telemetry import Sampler, recovery_metrics
 
 
 def pct(xs, p):
@@ -147,6 +148,115 @@ def scenario_chaos(a, n_consumers):
     }
 
 
+def scenario_recovery(a):
+    """Steady producer + consumers + background faults, then the database goes DOWN for a few
+    seconds. Samples queue backlog, DLQ depth, committed rows and injected faults 4x/second so
+    dashboard.py can draw the outage and the recovery."""
+    n = a.recovery_events
+    if a.outage_at + a.outage_seconds >= n / a.produce_rate:
+        raise SystemExit("outage must end before the producer finishes: lower --outage-at/--outage-seconds "
+                         "or raise --recovery-events")
+    inner_q = make_queue(a, vt=a.visibility_timeout)
+    q = FlakyQueue(inner_q, send_fail_rate=0.02, dup_rate=0.05, seed=3)
+    events = list(generate(n, seed=99))
+    store = FlakyStore(make_store(a), fail_before_rate=0.02, fail_after_rate=0.02, seed=4)
+    poison = POISON_BODIES * 25                         # 100 malformed messages, sent up front
+    for i in range(0, len(poison), 10):
+        inner_q.send_batch(poison[i:i + 10])
+
+    consumers = []
+    for i in range(a.recovery_consumers):
+        rng = random.Random(2000 + i)
+        consumers.append(Consumer(inner_q, store, batch_size=10, max_attempts=4,
+                                  crash_after_commit=lambda r=rng: r.random() < 0.02, rng=rng))
+    producer = Producer(q)
+    done = threading.Event()
+    published = [0]
+    dropped_ids = set()
+    marks = []
+
+    def sample():
+        return {
+            "queue_depth": inner_q.depth(),
+            "dlq_depth": inner_q.dlq_depth(settle=False),
+            "rows": store.count(),
+            "published": published[0],
+            "dup_injected": q.injected_duplicates,
+            "send_fail_injected": q.injected_send_failures,
+            "db_err_injected": store.injected_before + store.injected_after,
+            "crashes": sum(c.stats.crashes for c in consumers),
+        }
+
+    sampler = Sampler(sample, interval=0.25)
+
+    def produce():
+        t0 = time.perf_counter()
+        for i in range(0, n, 10):
+            chunk = events[i:i + 10]
+            res = producer.publish(chunk)
+            published[0] += len(chunk) - len(res.dropped)
+            dropped_ids.update(json.loads(b)["event_id"] for b in res.dropped)
+            wait = t0 + (i + 10) / a.produce_rate - time.perf_counter()
+            if wait > 0:
+                time.sleep(wait)
+        done.set()
+
+    def outage():
+        time.sleep(a.outage_at)
+        marks.append({"t": round(sampler.now(), 3), "label": "database outage starts"})
+        store.outage = True
+        time.sleep(a.outage_seconds)
+        store.outage = False
+        marks.append({"t": round(sampler.now(), 3), "label": "database recovers"})
+
+    sampler.start()
+    threads = [threading.Thread(target=c.run_until_drained, kwargs={"producer_done": done.is_set})
+               for c in consumers]
+    threads += [threading.Thread(target=produce), threading.Thread(target=outage)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    total_s = sampler.now()
+    time.sleep(1.0)                                     # flat tail: shows the settled state
+    series = sampler.stop()
+
+    stats = ConsumerStats()
+    [stats.merge(c.stats) for c in consumers]
+    expected = {e.event_id for e in events} - dropped_ids
+    have = store.all_ids()
+    dlq = inner_q.dlq_depth()
+    return {
+        "scenario": "recovery", "consumers": len(consumers), "valid_events": n,
+        "poison_messages": len(poison), "produce_rate_per_sec": a.produce_rate,
+        "visibility_timeout_s": a.visibility_timeout,
+        "outage": {"starts_at_s": marks[0]["t"], "ends_at_s": marks[1]["t"],
+                   "seconds": round(marks[1]["t"] - marks[0]["t"], 2)},
+        "background_fault_rates": {"producer_send_failure": 0.02, "duplicate_message": 0.05,
+                                   "db_error_before_write": 0.02, "db_error_after_commit": 0.02,
+                                   "consumer_crash_after_commit": 0.02},
+        "injected": {
+            "duplicate_messages_sent": q.injected_duplicates,
+            "producer_send_failures": q.injected_send_failures,
+            "db_errors_background": store.injected_before + store.injected_after,
+            "consumer_crashes_after_commit": stats.crashes,
+            "db_writes_rejected_during_outage": store.outage_errors,
+        },
+        "absorbed": {
+            "producer_dropped": len(dropped_ids),
+            "db_retries_in_process": stats.store_retries,
+            "batches_left_for_redelivery": stats.batches_left_for_redelivery,
+            "replayed_rows_skipped_by_on_conflict": stats.duplicates_skipped,
+        },
+        "result": {
+            "rows_in_db": len(have), "expected_rows": len(expected),
+            "missing": len(expected - have), "unexpected_extra": len(have - expected),
+            "dead_letter_queue_depth": dlq, "seconds_to_finish": round(total_s, 2),
+        },
+        "recovery": recovery_metrics(series, marks[0]["t"], marks[1]["t"]),
+        "invariants_hold": (have == expected and store.count() == len(expected) and dlq == len(poison)),
+        "sampler_errors": sampler.errors, "marks": marks, "timeseries": series,
+    }
+
+
 def save(path, results):
     with open(path, "w") as f:
         json.dump(results, f, indent=2)
@@ -162,11 +272,19 @@ def main():
     ap.add_argument("--throughput-events", type=int, default=20000)
     ap.add_argument("--chaos-events", type=int, default=100000)
     ap.add_argument("--events", type=int, help="shortcut: sets both event counts")
-    ap.add_argument("--skip-throughput", action="store_true", help="run only the chaos scenarios")
+    ap.add_argument("--skip-throughput", action="store_true", help="skip the throughput scenarios")
+    ap.add_argument("--only", choices=["throughput", "chaos", "recovery"],
+                    help="run just one scenario family")
+    ap.add_argument("--recovery-events", type=int, default=20000)
+    ap.add_argument("--produce-rate", type=float, default=600.0, help="recovery: events/sec produced")
+    ap.add_argument("--outage-at", type=float, default=8.0, help="recovery: seconds until the DB goes down")
+    ap.add_argument("--outage-seconds", type=float, default=4.0, help="recovery: how long the DB stays down")
+    ap.add_argument("--visibility-timeout", type=float, default=2.0, help="recovery: queue visibility timeout (s)")
+    ap.add_argument("--recovery-consumers", type=int, default=2)
     ap.add_argument("--out", default="results.json")
     a = ap.parse_args()
     if a.events:
-        a.throughput_events = a.chaos_events = a.events
+        a.throughput_events = a.chaos_events = a.recovery_events = a.events
 
     env = {
         "store": a.store + (f" (sqlite {sqlite3.sqlite_version}, WAL, synchronous={a.sqlite_sync})"
@@ -176,15 +294,23 @@ def main():
     }
     print(json.dumps(env), file=sys.stderr)
     results = {"environment": env, "runs": []}
-    for bs in (() if a.skip_throughput else (1, 10)):
+    run_tp = a.only in (None, "throughput") and not a.skip_throughput
+    run_chaos = a.only in (None, "chaos")
+    run_rec = a.only in (None, "recovery")
+    for bs in ((1, 10) if run_tp else ()):
         r = scenario_throughput(a, bs)
         results["runs"].append(r)
         print(json.dumps(r), flush=True)
         save(a.out, results)
-    for nc in (1, 4):
+    for nc in ((1, 4) if run_chaos else ()):
         r = scenario_chaos(a, nc)
         results["runs"].append(r)
         print(json.dumps(r), flush=True)
+        save(a.out, results)
+    if run_rec:
+        r = scenario_recovery(a)
+        results["runs"].append(r)
+        print(json.dumps({k: v for k, v in r.items() if k != "timeseries"}), flush=True)
         save(a.out, results)
     if not all(r.get("invariants_hold", r.get("all_events_stored_exactly_once")) for r in results["runs"]):
         sys.exit("INVARIANT VIOLATION")

@@ -26,3 +26,16 @@ class ProducerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StrictSqsLimitTests(unittest.TestCase):
+    def test_duplicates_never_push_a_batch_past_the_sqs_limit_of_10(self):
+        class Strict(InMemoryQueue):
+            def send_batch(self, bodies):
+                assert len(bodies) <= 10, f"batch of {len(bodies)} exceeds SQS limit"
+                return super().send_batch(bodies)
+        inner = Strict()
+        q = FlakyQueue(inner, dup_rate=1.0)              # every entry duplicated -> 20 per batch
+        res = Producer(q, sleep=lambda s: None).publish(generate(100, seed=4))
+        self.assertEqual(res.dropped, [])
+        self.assertEqual(inner.depth(), 200)

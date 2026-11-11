@@ -97,13 +97,15 @@ class Consumer:
         s.batch_latencies.append(time.perf_counter() - t0)
         return len(msgs)
 
-    def run_until_drained(self, idle_sleep: float = 0.002) -> None:
+    def run_until_drained(self, idle_sleep: float = 0.002, producer_done=None) -> None:
+        """Run until the queue is empty. If `producer_done` is given (a callable), also wait for
+        it to return True, so an empty queue while the producer is still sending isn't "done"."""
         while True:
             try:
                 n = self.run_once()
             except SimulatedCrash:
                 continue  # "process restarted"; unacked messages will be redelivered
             if n == 0:
-                if self.queue.is_drained():
+                if self.queue.is_drained() and (producer_done is None or producer_done()):
                     return
                 time.sleep(idle_sleep)

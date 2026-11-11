@@ -117,7 +117,7 @@ class InMemoryQueue:
         with self._lock:
             return len(self._bodies)
 
-    def dlq_depth(self) -> int:
+    def dlq_depth(self, settle: bool = True) -> int:
         with self._lock:
             return len(self.dlq)
 
@@ -179,8 +179,16 @@ class SqsQueue:
         self.delete(msg.receipt)
         return True
 
-    def dlq_depth(self) -> int:
-        time.sleep(1.0)  # SQS counts are eventually consistent
+    def depth(self) -> int:
+        """Visible + in-flight messages (approximate, like everything SQS reports)."""
+        a = self.client.get_queue_attributes(
+            QueueUrl=self.queue_url,
+            AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"])["Attributes"]
+        return int(a["ApproximateNumberOfMessages"]) + int(a["ApproximateNumberOfMessagesNotVisible"])
+
+    def dlq_depth(self, settle: bool = True) -> int:
+        if settle:
+            time.sleep(1.0)  # SQS counts are eventually consistent
         a = self.client.get_queue_attributes(
             QueueUrl=self.dlq_url, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
         return int(a["ApproximateNumberOfMessages"])

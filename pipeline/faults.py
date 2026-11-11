@@ -56,8 +56,13 @@ class FlakyStore:
         self.rng = random.Random(seed)
         self.injected_before = 0
         self.injected_after = 0
+        self.outage = False        # flip to True to make EVERY write fail (database down)
+        self.outage_errors = 0
 
     def insert_batch(self, events):
+        if self.outage:
+            self.outage_errors += 1
+            raise TransientStoreError("injected: database outage")
         if self.rng.random() < self.fail_before_rate:
             self.injected_before += 1
             raise TransientStoreError("injected: connection dropped before write")

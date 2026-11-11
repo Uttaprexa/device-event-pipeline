@@ -56,6 +56,14 @@ backlog, DLQ depth, rows committed and cumulative injected faults four times a s
 - dead-letter depth (stays at the number of malformed messages: no valid message is dead-lettered)
 - injected faults over time, with the outage window shaded on every chart
 
+Screenshots of `results/postgres_sqs_recovery.html` from the Postgres + SQS run (dark mode; the page also has a light theme):
+
+![Summary cards and throughput chart: committed throughput falls from 600/s to 0 during a 4 s database outage, then catches up at up to 1,797/s](docs/dashboard_summary_throughput.png)
+
+![Queue backlog peaks at 2,566 messages during the outage and clears about 3 s after recovery; the dead-letter queue stays flat at 100](docs/dashboard_backlog_dlq.png)
+
+![Cumulative injected faults over the run: duplicate messages, producer send failures, DB errors, consumer crashes](docs/dashboard_faults.png)
+
 Design note: a valid message is dead-lettered if it is received `maxReceiveCount` times without being
 deleted, so an outage longer than about `maxReceiveCount x visibility timeout` (5 x 2 s here) would start
 sending valid messages to the DLQ. That is what the DLQ alarm is for, and the outage length is a parameter
